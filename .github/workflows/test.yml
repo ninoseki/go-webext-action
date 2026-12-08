@@ -1,0 +1,199 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Installs the real go-webext binary. No store credentials are available, so
+  # the go-webext call itself is expected to fail; we only check the install.
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        version: [latest, v0.4.4]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run action
+        id: run
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ matrix.version }}
+          cache: ${{ matrix.version == 'latest' }}
+          command: status
+          browser: chrome
+          app-id: dummy
+
+      - name: Assert go-webext is installed and on PATH
+        run: |
+          set -euo pipefail
+          command -v go-webext
+          test -x "${HOME}/.go-webext-bin/go-webext"
+          go-webext --help
+
+  # Seeds the action's binary cache with a stub that echoes its arguments, so
+  # the action restores it (cache hit) and we can assert on the exact argv
+  # without talking to any store.
+  args:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      STUB_VERSION: stub-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create stub go-webext
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.go-webext-bin"
+          cat > "${HOME}/.go-webext-bin/go-webext" <<'EOF'
+          #!/usr/bin/env bash
+          for a in "$@"; do printf '<%s>\n' "$a"; done
+          for a in "$@"; do
+            if [ "$a" = "--skip-if-in-progress" ]; then
+              echo "edge publish skipped: stub in-progress submission"
+            fi
+          done
+          EOF
+          chmod +x "${HOME}/.go-webext-bin/go-webext"
+
+      - name: Seed cache with stub
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.go-webext-bin
+          key: go-webext-${{ env.STUB_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Edge publish with skip flags
+        id: edge
+        uses: ./
+        with:
+          version: ${{ env.STUB_VERSION }}
+          cache: "true"
+          command: publish
+          browser: edge
+          app-id: edge-product
+          skip-if-in-progress: "true"
+          skip-marker: ./edge-skipped
+          verbose: "true"
+
+      - name: Assert edge args and skipped output
+        env:
+          OUT: ${{ steps.edge.outputs.stdout }}
+          SKIPPED: ${{ steps.edge.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          expected='<--verbose>
+          <publish>
+          <edge>
+          <--app>
+          <edge-product>
+          <--skip-marker>
+          <./edge-skipped>
+          <--skip-if-in-progress>
+          edge publish skipped: stub in-progress submission'
+          diff <(printf '%s\n' "${expected}" | sed 's/^ *//') <(printf '%s\n' "${OUT}")
+          test "${SKIPPED}" = "true"
+
+      - name: Chrome publish with options and extra args
+        id: chrome
+        uses: ./
+        with:
+          version: ${{ env.STUB_VERSION }}
+          cache: "true"
+          command: publish
+          browser: chrome
+          app-id: chrome-item
+          target: trustedTesters
+          percentage: "50"
+          expedited: "true"
+          staged: "true"
+          args: --extra one
+
+      - name: Assert chrome args and skipped output
+        env:
+          OUT: ${{ steps.chrome.outputs.stdout }}
+          SKIPPED: ${{ steps.chrome.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          expected='<publish>
+          <chrome>
+          <--app>
+          <chrome-item>
+          <--target>
+          <trustedTesters>
+          <--percentage>
+          <50>
+          <--expedited>
+          <--staged>
+          <--extra>
+          <one>'
+          diff <(printf '%s\n' "${expected}" | sed 's/^ *//') <(printf '%s\n' "${OUT}")
+          test "${SKIPPED}" = "false"
+
+      - name: Firefox sign keeps multi-word values as one argument
+        id: firefox
+        uses: ./
+        with:
+          version: ${{ env.STUB_VERSION }}
+          cache: "true"
+          command: sign
+          browser: firefox
+          file: ./dist/firefox.zip
+          source: ./dist/source.zip
+          output: ./dist/firefox.xpi
+          approval-notes: build with make release
+
+      - name: Assert firefox args
+        env:
+          OUT: ${{ steps.firefox.outputs.stdout }}
+        run: |
+          set -euo pipefail
+          expected='<sign>
+          <firefox>
+          <--file>
+          <./dist/firefox.zip>
+          <--source>
+          <./dist/source.zip>
+          <--approval-notes>
+          <build with make release>
+          <--output>
+          <./dist/firefox.xpi>'
+          diff <(printf '%s\n' "${expected}" | sed 's/^ *//') <(printf '%s\n' "${OUT}")
+
+      - name: Invalid command is rejected
+        id: bad-command
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.STUB_VERSION }}
+          cache: "true"
+          command: delete
+          browser: chrome
+
+      - name: Invalid browser is rejected
+        id: bad-browser
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.STUB_VERSION }}
+          cache: "true"
+          command: status
+          browser: safari
+
+      - name: Assert invalid inputs failed
+        run: |
+          set -euo pipefail
+          test "${{ steps.bad-command.outcome }}" = "failure"
+          test "${{ steps.bad-browser.outcome }}" = "failure"
