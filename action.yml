@@ -8,7 +8,7 @@ branding:
 
 inputs:
   version:
-    description: Version of go-webext to install (e.g. "v0.4.1" or "latest").
+    description: Version of go-webext to install (e.g. "v0.4.4" or "latest").
     required: false
     default: latest
   go-version:
@@ -67,6 +67,16 @@ inputs:
   timeout:
     description: Edge update — upload timeout in seconds (passed as -t/--timeout).
     required: false
+  skip-if-in-progress:
+    description: Edge update/publish — skip instead of failing when a previous
+      submission is still in review (passed as --skip-if-in-progress).
+    required: false
+    default: "false"
+  skip-marker:
+    description: Edge update/publish — write a marker file at this path when the
+      operation is skipped (passed as --skip-marker). Requires
+      `skip-if-in-progress`.
+    required: false
   verbose:
     description: Enable debug-level logging (passed as -v/--verbose).
     required: false
@@ -86,6 +96,10 @@ outputs:
   stdout:
     description: Captured stdout from go-webext.
     value: ${{ steps.run.outputs.stdout }}
+  skipped:
+    description: "`true` when an Edge update/publish was skipped because a previous
+      submission is still in review (only with `skip-if-in-progress`), otherwise `false`."
+    value: ${{ steps.run.outputs.skipped }}
 
 runs:
   using: composite
@@ -125,7 +139,7 @@ runs:
 
     - name: Set up Go
       if: steps.cache.outputs.cache-hit != 'true' && inputs.go-version != ''
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ inputs.go-version }}
         cache: false
@@ -171,6 +185,8 @@ runs:
         INPUT_STAGED: ${{ inputs.staged }}
         INPUT_PERCENTAGE: ${{ inputs.percentage }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_SKIP_IF_IN_PROGRESS: ${{ inputs.skip-if-in-progress }}
+        INPUT_SKIP_MARKER: ${{ inputs.skip-marker }}
         INPUT_VERBOSE: ${{ inputs.verbose }}
         INPUT_ARGS: ${{ inputs.args }}
       run: |
@@ -207,8 +223,10 @@ runs:
         [ -n "${INPUT_TARGET}" ]         && cmd_args+=(--target "${INPUT_TARGET}")
         [ -n "${INPUT_PERCENTAGE}" ]     && cmd_args+=(--percentage "${INPUT_PERCENTAGE}")
         [ -n "${INPUT_TIMEOUT}" ]        && cmd_args+=(--timeout "${INPUT_TIMEOUT}")
+        [ -n "${INPUT_SKIP_MARKER}" ]    && cmd_args+=(--skip-marker "${INPUT_SKIP_MARKER}")
         [ "${INPUT_EXPEDITED}" = "true" ] && cmd_args+=(--expedited)
         [ "${INPUT_STAGED}" = "true" ]    && cmd_args+=(--staged)
+        [ "${INPUT_SKIP_IF_IN_PROGRESS}" = "true" ] && cmd_args+=(--skip-if-in-progress)
 
         extra_args=()
         if [ -n "${INPUT_ARGS}" ]; then
@@ -220,7 +238,9 @@ runs:
 
         out_file="$(mktemp)"
         set +e
-        go-webext "${global_args[@]}" "${INPUT_COMMAND}" "${INPUT_BROWSER}" "${cmd_args[@]}" "${extra_args[@]}" \
+        # ${arr[@]+"${arr[@]}"} expands empty arrays safely under `set -u` on bash < 4.4.
+        go-webext ${global_args[@]+"${global_args[@]}"} "${INPUT_COMMAND}" "${INPUT_BROWSER}" \
+          ${cmd_args[@]+"${cmd_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} \
           | tee "${out_file}"
         status=${PIPESTATUS[0]}
         set -e
@@ -230,6 +250,12 @@ runs:
           cat "${out_file}"
           echo '__GO_WEBEXT_EOF__'
         } >> "${GITHUB_OUTPUT}"
+
+        if [ "${status}" -eq 0 ] && grep -Eq '^edge (update|publish) skipped: ' "${out_file}"; then
+          echo "skipped=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "skipped=false" >> "${GITHUB_OUTPUT}"
+        fi
 
         rm -f "${out_file}"
         exit "${status}"
